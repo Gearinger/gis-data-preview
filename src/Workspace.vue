@@ -1,0 +1,705 @@
+<script setup lang="ts">
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { Map, NavigationControl } from 'maplibre-gl'
+import type { Cesium3DTileset, EllipsoidTerrainProvider, ImageryLayer, TerrainProvider, Viewer } from 'cesium'
+import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { historyLabel, readHistory, rememberSource, writeHistory } from './sourceHistory'
+import type { RecentSource, SourceKind } from './sourceHistory'
+import { basemaps, basemapInsertionPoint, basemapLayerId, defaultBasemap, getBasemap } from './basemaps'
+import type { BasemapId } from './basemaps'
+import { terrainBaseUrl } from './sourceUrls'
+
+type Kind = SourceKind
+type Layer = {
+  id: string
+  label: string
+  address: string
+  internalName?: string
+  fileTemplate?: string
+  sourceCrs?: string
+  kind: Kind
+  visible: boolean
+  local: boolean
+  mounted?: boolean
+  sourceLayers?: number
+  resourceUrl?: string
+  bounds?: [number, number, number, number]
+  imagery?: ImageryLayer
+  tileset?: Cesium3DTileset
+  terrain?: TerrainProvider
+}
+type TileMetadata = { minzoom?: number; maxzoom?: number; bounds?: [number, number, number, number]; names: string[] }
+type WmsLayer = { name: string; title: string; bounds: Layer['bounds'] | null }
+type WmsCapabilities = { version: string; layers: WmsLayer[] }
+
+const mapElement = ref<HTMLElement>()
+const sceneElement = ref<HTMLElement>()
+const ModelView = defineAsyncComponent(() => import('./ModelView.vue'))
+const mode = ref<'2d' | '3d' | 'model'>('2d')
+const activeModelId = ref('')
+const addOpen = ref(true)
+const detail = shallowRef<Layer>()
+const detailDialog = ref<HTMLDialogElement>()
+const detailAddress = ref<HTMLTextAreaElement>()
+const copyStatus = ref('')
+const dragging = ref(false)
+let endDropListener: (() => void) | undefined
+const kind = ref<Kind>('xyz')
+const address = ref('')
+const sourceLayer = ref('')
+const local = ref(false)
+const fileTemplate = ref('')
+const desktop = isTauri()
+const error = ref('')
+const busy = ref(false)
+const layers = shallowRef<Layer[]>([])
+const pointer = ref('')
+const selectedBasemap = ref<BasemapId>(defaultBasemap)
+const sourceCrs = ref<RecentSource['sourceCrs']>('')
+const useLastBandAsAlpha = ref(false)
+const picking = ref(false)
+const historyWarning = ref('')
+const history = shallowRef(readHistory())
+const isFileKind = (value: Kind) => value === 'geotiff' || value === 'vector' || value === 'model'
+const isFileSource = computed(() => isFileKind(kind.value))
+const isLocalSource = computed(() => isFileSource.value || (kind.value !== 'wms' && local.value))
+const historyKey = computed(() => kind.value + (isLocalSource.value ? ':local' : ':url'))
+const recentSources = computed(() => history.value[historyKey.value] ?? [])
+const discoveringWms = ref(false)
+const wms = shallowRef<WmsCapabilities & { address: string }>()
+const currentWms = computed(() => wms.value?.address === address.value.trim() ? wms.value : undefined)
+const selectedWmsLayer = computed(() => currentWms.value?.layers.find(layer => layer.name === sourceLayer.value))
+const labels = {
+  geotiff: 'GeoTIFF', vector: '矢量文件（SHP / FGB / GeoJSON）', xyz: 'XYZ 影像', mvt: 'MVT 矢量',
+  wms: 'WMS 服务', '3dtiles': '3D Tiles', terrain: 'Cesium Terrain', model: '本地模型（GLB / OBJ / FBX）',
+}
+const activeModel = computed(() => layers.value.find(layer => layer.id === activeModelId.value))
+function layerFormat(layer: Layer) {
+  const extension = layer.label.split('.').at(-1)?.toLowerCase()
+  if (layer.kind === 'vector' || layer.kind === 'model') {
+    if (extension === 'geojson' || extension === 'json') return 'GeoJSON'
+    if (extension) return extension.toUpperCase()
+  }
+  return labels[layer.kind]
+}
+let map: Map | undefined
+let mapReady = false
+let scene: Viewer | undefined
+let ellipsoid: EllipsoidTerrainProvider | undefined
+let terrainBasemap: ImageryLayer | undefined
+let disposed = false
+
+async function fillDroppedPath(paths: string[]) {
+  if (busy.value || picking.value) return
+  addOpen.value = true
+  error.value = ''
+  if (paths.length !== 1) {
+    error.value = '请一次拖入一个文件或目录。'
+    return
+  }
+  try {
+    const format = await invoke<Kind | 'directory' | null>('identify_source_path', { path: paths[0] })
+    if (!format) throw new Error('无法识别此文件类型，请在数据类型中选择。')
+    kind.value = format === 'directory' ? (kind.value === 'mvt' ? 'mvt' : 'xyz') : format
+    local.value = true
+    address.value = paths[0]
+    sourceCrs.value = ''
+    useLastBandAsAlpha.value = false
+  } catch (cause) {
+    error.value = String(cause)
+  }
+}
+
+async function browse() {
+  if (picking.value || busy.value) return
+  const selectedGroup = historyKey.value
+  picking.value = true
+  error.value = ''
+  try {
+    const selected = await invoke<string | null>('choose_source_path', { kind: kind.value })
+    if (selected && selectedGroup === historyKey.value) address.value = selected
+  } catch (cause) {
+    error.value = String(cause)
+  } finally {
+    picking.value = false
+  }
+}
+
+async function discoverWms() {
+  if (discoveringWms.value || busy.value) return
+  const requested = address.value.trim()
+  discoveringWms.value = true
+  error.value = ''
+  try {
+    const capabilities = await invoke<WmsCapabilities>('discover_wms', { address: requested })
+    if (kind.value !== 'wms' || address.value.trim() !== requested) return
+    wms.value = { ...capabilities, address: requested }
+    if (!selectedWmsLayer.value) sourceLayer.value = capabilities.layers[0].name
+  } catch (cause) {
+    error.value = String(cause)
+  } finally {
+    discoveringWms.value = false
+  }
+}
+
+function selectRecent(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const entry = recentSources.value[select.selectedIndex - 1]
+  if (entry) {
+    address.value = entry.address
+    fileTemplate.value = entry.fileTemplate
+    sourceLayer.value = entry.sourceLayer
+    sourceCrs.value = entry.sourceCrs
+    useLastBandAsAlpha.value = entry.useLastBandAsAlpha
+    error.value = ''
+  }
+  select.selectedIndex = 0
+}
+
+function persistHistory(next: typeof history.value) {
+  historyWarning.value = writeHistory(next) ? '' : '历史记录仅在本次运行中保留。'
+  history.value = next
+}
+
+function clearRecent() {
+  const next = { ...history.value }
+  delete next[historyKey.value]
+  persistHistory(next)
+}
+
+onMounted(() => {
+  if (desktop) {
+    void getCurrentWebview().onDragDropEvent(({ payload }) => {
+      dragging.value = payload.type === 'over' || payload.type === 'enter'
+      if (payload.type === 'drop') void fillDroppedPath(payload.paths)
+    }).then(unlisten => {
+      if (disposed) unlisten()
+      else endDropListener = unlisten
+    }).catch(cause => console.warn('File drop unavailable', cause))
+  }
+  try {
+    map = new Map({
+      container: mapElement.value!, center: [104, 35], zoom: 3,
+      style: { version: 8, sources: {}, layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#dce6e3' } }] },
+    })
+    map.addControl(new NavigationControl(), 'top-right')
+    map.once('style.load', () => { mapReady = true; updateMapBasemap() })
+    map.on('mousemove', event => {
+      pointer.value = event.lngLat.lng.toFixed(5) + '°, ' + event.lngLat.lat.toFixed(5) + '°'
+    })
+    map.on('error', event => { error.value = '二维地图加载失败。' + event.error.message })
+  } catch (cause) {
+    error.value = '无法启动二维地图。' + String(cause)
+  }
+})
+
+function updateMapBasemap() {
+  if (!map || !mapReady) return
+  if (map.getLayer(basemapLayerId)) map.removeLayer(basemapLayerId)
+  if (map.getSource(basemapLayerId)) map.removeSource(basemapLayerId)
+  if (mode.value !== '2d') return
+  const preset = getBasemap(selectedBasemap.value)
+  if (!preset) return
+  const before = basemapInsertionPoint(map.getStyle().layers.map(layer => layer.id))
+  map.addSource(basemapLayerId, {
+    type: 'raster', tiles: [preset.url], tileSize: 256, maxzoom: preset.maxZoom, attribution: preset.attribution,
+  })
+  map.addLayer({ id: basemapLayerId, type: 'raster', source: basemapLayerId }, before)
+}
+
+function replaceGlobeBasemap(next?: ImageryLayer) {
+  if (!scene) return
+  if (terrainBasemap) scene.imageryLayers.remove(terrainBasemap)
+  terrainBasemap = next
+}
+
+async function updateGlobeBasemap() {
+  if (!scene) return
+  const selected = selectedBasemap.value
+  const preset = getBasemap(selected)
+  if (!preset || mode.value !== '3d') {
+    replaceGlobeBasemap()
+    return
+  }
+  const { UrlTemplateImageryProvider, WebMercatorTilingScheme, Credit } = await import('cesium')
+  if (disposed || selected !== selectedBasemap.value || mode.value !== '3d' || !scene) return
+  const provider = new UrlTemplateImageryProvider({
+    url: preset.url, maximumLevel: preset.maxZoom, tilingScheme: new WebMercatorTilingScheme(),
+    credit: new Credit(preset.attribution, true),
+  })
+  replaceGlobeBasemap(scene.imageryLayers.addImageryProvider(provider, 0))
+}
+
+watch([selectedBasemap, mode], () => {
+  updateMapBasemap()
+  void updateGlobeBasemap().catch(cause => { error.value = String(cause) })
+})
+
+async function show(view: '2d' | '3d') {
+  mode.value = view
+  await nextTick()
+  if (view === '2d') {
+    map?.resize()
+    return
+  }
+  if (!scene) {
+    const { Viewer, EllipsoidTerrainProvider, Color } = await import('cesium')
+    await import('cesium/Build/Cesium/Widgets/widgets.css')
+    if (disposed) return
+    if (!scene) {
+      ellipsoid = new EllipsoidTerrainProvider()
+      scene = new Viewer(sceneElement.value!, {
+        baseLayer: false, terrainProvider: ellipsoid,
+        baseLayerPicker: false, geocoder: false, animation: false, timeline: false,
+        homeButton: false, sceneModePicker: false, navigationHelpButton: false,
+        selectionIndicator: false, infoBox: false,
+      })
+      scene.scene.globe.baseColor = Color.fromCssColorString('#587472')
+      await updateGlobeBasemap()
+    }
+  }
+  const { UrlTemplateImageryProvider, WebMercatorTilingScheme, Rectangle } = await import('cesium')
+  if (disposed) return
+  for (const layer of [...layers.value].reverse()) {
+    if (!['xyz', 'geotiff'].includes(layer.kind) || !layer.resourceUrl || layer.imagery) continue
+    const provider = new UrlTemplateImageryProvider({
+      url: layer.resourceUrl,
+      tilingScheme: new WebMercatorTilingScheme(),
+      rectangle: layer.bounds ? Rectangle.fromDegrees(...layer.bounds) : undefined,
+      maximumLevel: layer.kind === 'geotiff' ? 22 : undefined,
+    })
+    layer.imagery = scene.imageryLayers.addImageryProvider(provider)
+    layer.imagery.show = layer.visible
+  }
+  scene.resize()
+}
+
+async function changeView(view: '2d' | '3d') {
+  error.value = ''
+  try {
+    await show(view)
+  } catch (cause) {
+    error.value = '无法启动三维场景。' + String(cause)
+  }
+}
+
+function mapLayerIds(layer: Layer) {
+  if (['3dtiles', 'terrain', 'model'].includes(layer.kind)) return []
+  if (layer.kind !== 'mvt' && layer.kind !== 'vector') return [layer.id]
+  return Array.from({ length: layer.sourceLayers ?? 0 }, (_, index) =>
+    ['fill', 'line', 'point'].map(suffix => layer.id + '-' + index + '-' + suffix)).flat()
+}
+
+async function readMvtMetadata(base: string): Promise<TileMetadata | undefined> {
+  const response = await fetch(base + 'metadata.json')
+  if (!response.ok) return
+  const metadata = await response.json()
+  const details = typeof metadata.json === 'string' ? JSON.parse(metadata.json) : metadata
+  const names: string[] = Array.isArray(details.vector_layers)
+    ? details.vector_layers.map((entry: { id?: string }) => entry.id).filter((id: unknown): id is string => typeof id === 'string' && !!id)
+    : []
+  const bounds = (typeof metadata.bounds === 'string' ? metadata.bounds.split(',') : metadata.bounds)?.map(Number)
+  return {
+    names,
+    minzoom: Number.isFinite(+metadata.minzoom) ? +metadata.minzoom : undefined,
+    maxzoom: Number.isFinite(+metadata.maxzoom) ? +metadata.maxzoom : undefined,
+    bounds: bounds?.length === 4 && bounds.every(Number.isFinite) ? bounds : undefined,
+  }
+}
+
+async function addMapLayer(layer: Layer, url: string, names: string[], metadata?: TileMetadata) {
+  if (!map || !mapReady) throw new Error('二维地图尚未就绪。')
+  if (layer.kind === 'xyz' || layer.kind === 'geotiff' || layer.kind === 'wms') {
+    map.addSource(layer.id, { type: 'raster', tiles: [url], tileSize: 256, bounds: layer.bounds,
+      maxzoom: layer.kind === 'geotiff' ? 22 : undefined })
+    map.addLayer({ id: layer.id, type: 'raster', source: layer.id })
+    if (layer.bounds) zoomToBounds(layer.bounds)
+    return
+  }
+  const styleLayers = layer.kind === 'vector' ? [undefined] : names
+  layer.sourceLayers = styleLayers.length
+  if (layer.kind === 'vector') {
+    map.addSource(layer.id, { type: 'geojson', data: url })
+  } else {
+    map.addSource(layer.id, { type: 'vector', tiles: [url], minzoom: metadata?.minzoom, maxzoom: metadata?.maxzoom })
+  }
+  styleLayers.forEach((name, index) => {
+    const common = { source: layer.id, ...(name ? { 'source-layer': name } : {}) }
+    const [fill, line, point] = mapLayerIds(layer).slice(index * 3, index * 3 + 3)
+    map!.addLayer({ ...common, id: fill, type: 'fill', filter: ['==', '$type', 'Polygon'],
+      paint: { 'fill-color': '#208b76', 'fill-opacity': 0.35, 'fill-outline-color': '#176353' } })
+    map!.addLayer({ ...common, id: line, type: 'line', filter: ['==', '$type', 'LineString'],
+      paint: { 'line-color': '#1b586c', 'line-width': 1.8 } })
+    map!.addLayer({ ...common, id: point, type: 'circle', filter: ['==', '$type', 'Point'],
+      paint: { 'circle-color': '#176353', 'circle-radius': 4, 'circle-stroke-width': 1, 'circle-stroke-color': '#fff' } })
+  })
+  if (layer.kind === 'vector') {
+    const source = map.getSource<import('maplibre-gl').GeoJSONSource>(layer.id)
+    const bounds = await source?.getBounds()
+    if (bounds && !bounds.isEmpty() && map?.getSource(layer.id)) {
+      layer.bounds = [...bounds.getSouthWest().toArray(), ...bounds.getNorthEast().toArray()]
+      zoomToBounds(layer.bounds)
+    }
+  }
+  if (metadata?.bounds) {
+    layer.bounds = metadata.bounds
+    zoomToBounds(layer.bounds)
+  }
+}
+
+async function addLayer() {
+  if (busy.value || picking.value) return
+  busy.value = true
+  error.value = ''
+  let layer: Layer | undefined
+  try {
+    const entered = address.value.trim()
+    const submittedGroup = historyKey.value
+    const submitted: RecentSource = {
+      address: entered,
+      fileTemplate: fileTemplate.value.trim(),
+      sourceLayer: sourceLayer.value.trim(),
+      sourceCrs: sourceCrs.value,
+      useLastBandAsAlpha: useLastBandAsAlpha.value,
+    }
+    const isLocal = isLocalSource.value
+    const selectedKind = kind.value
+    const parsed = isLocal ? undefined : new URL(entered)
+    if (parsed && !['http:', 'https:'].includes(parsed.protocol)) throw new Error('请输入 HTTP 或 HTTPS 地址。')
+    const template = isLocal ? submitted.fileTemplate || (selectedKind === 'mvt' ? '{z}/{x}/{y}.pbf' : '{z}/{x}/{y}.png') : entered
+    if (['xyz', 'mvt'].includes(selectedKind) && !['{z}', '{x}', '{y}'].every(token => template.includes(token))) {
+      throw new Error('瓦片模板需要包含 {z}、{x} 和 {y}。')
+    }
+    const internalName = sourceLayer.value.trim()
+    layer = {
+      id: crypto.randomUUID(),
+      label: (kind.value === 'mvt' && internalName) || parsed?.host || entered.split(/[\\/]/).filter(Boolean).at(-1) || entered,
+      kind: selectedKind, visible: true, local: isLocal, address: entered,
+      sourceCrs: submitted.sourceCrs,
+      internalName: selectedKind === 'mvt' ? internalName : undefined,
+      fileTemplate: isLocal && ['xyz', 'mvt'].includes(selectedKind) ? template : undefined,
+    }
+    let resourceUrl = template
+    let metadata: TileMetadata | undefined
+    if (layer.kind === 'wms') {
+      const capabilities = currentWms.value
+      const selection = selectedWmsLayer.value
+      if (!capabilities || !selection) throw new Error('请读取服务并选择 WMS 图层。')
+      await invoke('mount_wms', { id: layer.id, address: entered, version: capabilities.version, layer: selection.name })
+      layer.mounted = true
+      layer.label = selection.title
+      layer.internalName = selection.name
+      layer.bounds = selection.bounds ?? undefined
+      resourceUrl = convertFileSrc(layer.id, 'gisdata') + '/{z}/{x}/{y}.png'
+    } else if (layer.local) {
+      let entry = template
+      if (layer.kind === 'geotiff') {
+        layer.bounds = await invoke('mount_raster', {
+          id: layer.id, path: entered, sourceCrs: sourceCrs.value || null,
+          useLastBandAsAlpha: useLastBandAsAlpha.value,
+        })
+        entry = '{z}/{x}/{y}.png'
+      } else if (layer.kind === 'vector') {
+        await invoke('mount_vector', { id: layer.id, path: entered, sourceCrs: submitted.sourceCrs || null })
+        entry = 'preview.geojson'
+      } else if (layer.kind === 'model') {
+        entry = encodeURIComponent(await invoke<string>('mount_model', { id: layer.id, path: entered }))
+      } else {
+        await invoke('mount_directory', { id: layer.id, path: entered })
+        if (layer.kind === '3dtiles') entry = 'tileset.json'
+        if (layer.kind === 'terrain') entry = ''
+      }
+      layer.mounted = true
+      const base = convertFileSrc(layer.id, 'gisdata') + '/'
+      resourceUrl = base + entry
+      if (layer.kind === 'mvt') metadata = await readMvtMetadata(base)
+    }
+    layer.resourceUrl = resourceUrl
+    if (layer.kind === '3dtiles') {
+      await show('3d')
+      const { Cesium3DTileset } = await import('cesium')
+      const tileset = await Cesium3DTileset.fromUrl(resourceUrl)
+      if (disposed || !scene) {
+        tileset.destroy()
+        return
+      }
+      scene.scene.primitives.add(tileset)
+      layer.tileset = tileset
+    } else if (layer.kind === 'terrain') {
+      await show('3d')
+      const { CesiumTerrainProvider, Resource } = await import('cesium')
+      const resource = new Resource({ url: terrainBaseUrl(resourceUrl).href })
+      try {
+        const manifest = await resource.getDerivedResource({ url: 'layer.json' }).fetchJson()
+        if (Array.isArray(manifest?.bounds) && manifest.bounds.length === 4
+          && manifest.bounds.every(Number.isFinite)
+          && manifest.bounds[0] < manifest.bounds[2] && manifest.bounds[1] < manifest.bounds[3]) {
+          layer.bounds = manifest.bounds as NonNullable<Layer['bounds']>
+        }
+      } catch (cause) {
+        if (layer.local) throw new Error('无法读取地形目录中的 layer.json。')
+        throw cause
+      }
+      layer.terrain = await CesiumTerrainProvider.fromUrl(resource)
+    } else if (layer.kind === 'model') {
+      activeModelId.value = layer.id
+      mode.value = 'model'
+    } else {
+      await show('2d')
+      const names = internalName ? [internalName] : metadata?.names ?? []
+      if (layer.kind === 'mvt' && !names.length) throw new Error('请输入 MVT 内部图层名。')
+      if (layer.kind === 'mvt') layer.internalName = names.join('、')
+      await addMapLayer(layer, resourceUrl, names, metadata)
+    }
+    layers.value = [layer, ...layers.value]
+    if (layer.terrain) selectTerrain(layer.id)
+    persistHistory(rememberSource(history.value, submittedGroup, submitted))
+    if (address.value.trim() === entered && historyKey.value === submittedGroup) address.value = ''
+    if (layer.tileset) void scene?.zoomTo(layer.tileset)
+    if (layer.terrain && layer.bounds) void locateBoundedLayer(layer)
+  } catch (cause) {
+    if (layer) releaseLayer(layer)
+    error.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    busy.value = false
+  }
+}
+
+function toggleLayer(layer: Layer) {
+  const visible = !layer.visible
+  if (layer.terrain) {
+    selectTerrain(visible ? layer.id : undefined)
+    return
+  }
+  if (layer.tileset) layer.tileset.show = visible
+  else for (const id of mapLayerIds(layer)) map?.setLayoutProperty(id, 'visibility', visible ? 'visible' : 'none')
+  if (layer.imagery) layer.imagery.show = visible
+  layers.value = layers.value.map(item => item.id === layer.id ? { ...item, visible } : item)
+}
+
+function releaseLayer(layer: Layer) {
+  if (layer.imagery) scene?.imageryLayers.remove(layer.imagery)
+  if (layer.tileset) scene?.scene.primitives.remove(layer.tileset)
+  else {
+    for (const id of mapLayerIds(layer)) if (map?.getLayer(id)) map.removeLayer(id)
+    if (map?.getSource(layer.id)) map.removeSource(layer.id)
+  }
+  if (layer.mounted) {
+    const command = layer.kind === 'wms' ? 'unmount_wms' : layer.kind === 'geotiff'
+      ? 'unmount_raster' : layer.kind === 'vector' ? 'unmount_vector' : 'unmount_directory'
+    void invoke(command, { id: layer.id }).catch(cause => { error.value = String(cause) })
+  }
+}
+
+function selectTerrain(id?: string) {
+  const active = layers.value.find(layer => layer.id === id)
+  if (scene && ellipsoid) scene.terrainProvider = active?.terrain ?? ellipsoid
+  layers.value = layers.value.map(layer => layer.terrain ? { ...layer, visible: layer.id === id } : layer)
+}
+
+function selectModel(layer: Layer) {
+  activeModelId.value = layer.id
+  mode.value = 'model'
+}
+
+async function viewDetails(layer: Layer) {
+  detail.value = layer
+  copyStatus.value = ''
+  await nextTick()
+  detailDialog.value?.showModal()
+}
+
+async function copyAddress() {
+  if (!detail.value) return
+  try {
+    await navigator.clipboard.writeText(detail.value.address)
+    copyStatus.value = '已复制'
+  } catch {
+    detailAddress.value?.focus()
+    detailAddress.value?.select()
+    copyStatus.value = '已选中地址'
+  }
+}
+
+function zoomToBounds(bounds: NonNullable<Layer['bounds']>) {
+  map?.fitBounds(bounds, { padding: 48, maxZoom: 18, duration: 0 })
+}
+
+async function locateBoundedLayer(layer: Layer) {
+  const bounds = layer.bounds
+  if (!bounds) return
+  if (layer.terrain || (mode.value === '3d' && layer.kind === 'geotiff')) {
+    if (mode.value !== '3d') await changeView('3d')
+    const { Rectangle } = await import('cesium')
+    scene?.camera.flyTo({ destination: Rectangle.fromDegrees(...bounds) })
+  } else {
+    if (mode.value !== '2d') await changeView('2d')
+    zoomToBounds(bounds)
+  }
+}
+
+function removeLayer(layer: Layer) {
+  releaseLayer(layer)
+  layers.value = layers.value.filter(item => item.id !== layer.id)
+  if (layer.terrain && layer.visible) selectTerrain()
+  if (activeModelId.value === layer.id) {
+    activeModelId.value = layers.value.find(item => item.kind === 'model')?.id ?? ''
+    if (mode.value === 'model' && !activeModelId.value) void changeView('2d')
+  }
+}
+
+function moveLayerUp(index: number) {
+  if (index === 0) return
+  const ordered = [...layers.value]
+  const [selected] = ordered.splice(index, 1)
+  ordered.splice(index - 1, 0, selected)
+  for (const layer of [...ordered].reverse()) {
+    for (const id of mapLayerIds(layer)) map?.moveLayer(id)
+    if (layer.imagery) scene?.imageryLayers.raiseToTop(layer.imagery)
+  }
+  layers.value = ordered
+}
+
+onBeforeUnmount(() => {
+  disposed = true
+  endDropListener?.()
+  map?.remove()
+  scene?.destroy()
+})
+</script>
+
+<template>
+  <header>
+    <strong>GIS 数据预览</strong>
+    <nav aria-label="地图视图">
+      <select v-if="mode !== 'model'" v-model="selectedBasemap" class="basemap-picker" aria-label="底图">
+        <option value="none">无底图</option>
+        <option v-for="(preset, id) in basemaps" :key="id" :value="id">{{ preset.label }}</option>
+      </select>
+      <button :aria-pressed="mode === '2d'" @click="changeView('2d')">二维地图</button>
+      <button :aria-pressed="mode === '3d'" @click="changeView('3d')">三维场景</button>
+      <button v-if="activeModel" :aria-pressed="mode === 'model'" @click="selectModel(activeModel)">模型预览</button>
+    </nav>
+  </header>
+  <main>
+    <aside>
+      <div class="sidebar-toolbar">
+        <button type="button" class="add-toggle" :aria-expanded="addOpen" aria-controls="source-form" @click="addOpen = !addOpen">
+          <span>{{ addOpen ? '−' : '+' }}</span> 添加数据
+        </button>
+      </div>
+      <form v-show="addOpen" id="source-form" @submit.prevent="addLayer">
+        <label>数据类型
+          <select v-model="kind">
+            <template v-for="(label, key) in labels" :key="key">
+              <option v-if="desktop || (!isFileKind(key) && key !== 'wms')" :value="key">{{ label }}</option>
+            </template>
+          </select>
+        </label>
+        <label v-if="desktop && !isFileSource && kind !== 'wms'">来源
+          <select v-model="local">
+            <option :value="false">服务 URL</option>
+            <option :value="true">本地目录</option>
+          </select>
+        </label>
+        <div class="address-field">
+          <label for="source-address">{{ isFileSource ? '文件路径' : isLocalSource ? '目录路径' : '服务地址' }}</label>
+          <div class="address-actions">
+            <input id="source-address" v-model="address" type="text" required :placeholder="isFileSource ? '选择文件或粘贴完整路径' : isLocalSource ? '选择瓦片目录' : kind === 'wms' ? 'https://…/wms' : kind === '3dtiles' ? 'https://…/tileset.json' : kind === 'terrain' ? 'https://…/layer.json' : 'https://…/{z}/{x}/{y}'">
+            <button v-if="desktop && isLocalSource" type="button" :disabled="busy || picking" @click="browse">浏览…</button>
+          </div>
+        </div>
+        <div v-if="recentSources.length" class="address-actions">
+          <select aria-label="最近使用的地址" :disabled="busy || picking" @change="selectRecent">
+            <option value="">最近使用</option>
+            <option v-for="(entry, index) in recentSources" :key="entry.address" :value="index">{{ historyLabel(entry, isLocalSource) }}</option>
+          </select>
+          <button type="button" aria-label="清空当前类型的历史" :disabled="busy || picking" @click="clearRecent">清空</button>
+        </div>
+        <p v-if="historyWarning" class="muted" role="status">{{ historyWarning }}</p>
+        <template v-if="kind === 'wms'">
+          <button type="button" :disabled="!address.trim() || discoveringWms || busy" @click="discoverWms">{{ discoveringWms ? '正在读取…' : '读取服务图层' }}</button>
+          <label v-if="currentWms">WMS 图层
+            <select v-model="sourceLayer">
+              <option v-for="layer in currentWms.layers" :key="layer.name" :value="layer.name">{{ layer.title }}</option>
+            </select>
+          </label>
+        </template>
+        <label v-if="kind === 'geotiff' || kind === 'vector'">源坐标系
+          <select v-model="sourceCrs">
+            <option value="">自动读取</option>
+            <option value="EPSG:4326">WGS 84</option>
+            <option value="EPSG:3857">Web 墨卡托</option>
+          </select>
+        </label>
+        <label v-if="kind === 'geotiff'" class="layer">
+          <input v-model="useLastBandAsAlpha" type="checkbox">
+          将末波段用作透明度
+        </label>
+        <label v-if="local && (kind === 'xyz' || kind === 'mvt')">瓦片路径模板
+          <input v-model="fileTemplate" :placeholder="kind === 'mvt' ? '{z}/{x}/{y}.pbf' : '{z}/{x}/{y}.png'">
+        </label>
+        <label v-if="kind === 'mvt'">内部图层名
+          <input v-model="sourceLayer" :required="!local" :placeholder="local ? '留空读取 metadata.json' : '例如 roads'">
+        </label>
+        <button class="primary" type="submit" :disabled="busy || picking || (kind === 'wms' && (!selectedWmsLayer || discoveringWms))">{{ busy ? '正在加载…' : '添加图层' }}</button>
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+      </form>
+      <section class="layers">
+        <h2>图层 <span>{{ layers.length }}</span></h2>
+        <p v-if="!layers.length" class="muted">添加数据源后，图层会显示在这里。</p>
+        <ul>
+          <li v-for="(layer, index) in layers" :key="layer.id" class="layer-row" :class="{ 'current-model': mode === 'model' && activeModelId === layer.id }">
+            <div class="layer-summary">
+              <input type="checkbox" :checked="layer.visible" :aria-label="'显示 ' + layer.label" @change="toggleLayer(layer)">
+              <button type="button" class="layer-title" :title="'查看 ' + layer.label + ' 的来源'" @click="viewDetails(layer)">
+                {{ layer.label }}<small>{{ layerFormat(layer) }}</small>
+              </button>
+              <button aria-label="移除图层" title="移除图层" class="icon-button" @click="removeLayer(layer)">×</button>
+            </div>
+            <div class="layer-actions">
+              <button v-if="layer.tileset" @click="changeView('3d').then(() => scene?.zoomTo(layer.tileset!))">定位</button>
+              <button v-else-if="layer.bounds" @click="locateBoundedLayer(layer)">定位</button>
+              <button v-else-if="layer.kind === 'model'" @click="selectModel(layer)">预览</button>
+              <button v-else-if="layer.terrain" @click="changeView('3d')">三维场景</button>
+              <button v-if="mapLayerIds(layer).length && index > 0" aria-label="上移图层" title="上移图层" @click="moveLayerUp(index)">↑</button>
+              <button @click="viewDetails(layer)">详情</button>
+            </div>
+          </li>
+        </ul>
+      </section>
+    </aside>
+    <div class="viewport" aria-label="地图画布">
+      <div v-show="mode === '2d'" ref="mapElement" class="canvas"></div>
+      <div v-show="mode === '3d'" ref="sceneElement" class="canvas"></div>
+      <ModelView v-if="mode === 'model' && activeModel?.resourceUrl" :url="activeModel.resourceUrl" :label="activeModel.label" :visible="activeModel.visible" />
+      <div v-if="mode === '2d' && selectedBasemap === 'none' && !layers.some(layer => mapLayerIds(layer).length)" class="map-empty">
+        <strong>添加图层以开始预览</strong>
+        <small>{{ desktop ? '可将文件或瓦片目录拖入窗口' : '在左侧输入服务地址' }}</small>
+      </div>
+      <div v-if="dragging" class="drop-overlay">松开鼠标以填写数据来源</div>
+    </div>
+  </main>
+  <footer><span>{{ mode === '2d' ? 'Web 墨卡托 · EPSG:3857' : mode === '3d' ? 'WGS 84 · 三维地球' : '独立模型 · 局部坐标' }}</span><span v-if="mode === '2d'">{{ pointer }}</span></footer>
+  <dialog ref="detailDialog" class="source-detail" aria-labelledby="detail-title">
+    <template v-if="detail">
+      <div class="dialog-heading">
+        <div><h2 id="detail-title">图层详情</h2><p>{{ detail.label }}</p></div>
+        <form method="dialog"><button type="submit" aria-label="关闭详情">×</button></form>
+      </div>
+      <dl>
+        <dt>数据类型</dt><dd>{{ layerFormat(detail) }}</dd>
+        <template v-if="detail.internalName"><dt>源图层</dt><dd>{{ detail.internalName }}</dd></template>
+        <template v-if="detail.fileTemplate"><dt>瓦片模板</dt><dd>{{ detail.fileTemplate }}</dd></template>
+        <template v-if="detail.sourceCrs"><dt>指定坐标系</dt><dd>{{ detail.sourceCrs }}</dd></template>
+        <template v-if="detail.bounds"><dt>经纬度范围</dt><dd>{{ detail.bounds.map(coordinate => coordinate.toFixed(5)).join('，') }}</dd></template>
+      </dl>
+      <label for="layer-address">{{ detail.local ? (isFileKind(detail.kind) ? '文件路径' : '目录路径') : '服务 URL' }}</label>
+      <textarea id="layer-address" ref="detailAddress" :value="detail.address" rows="3" readonly></textarea>
+      <button type="button" @click="copyAddress">复制地址</button>
+      <span class="copy-status" role="status">{{ copyStatus }}</span>
+    </template>
+  </dialog>
+</template>
+
