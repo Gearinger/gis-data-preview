@@ -7,9 +7,12 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { historyLabel, readHistory, rememberSource, writeHistory } from './sourceHistory'
 import type { RecentSource, SourceKind } from './sourceHistory'
+import { renderWindowLabels, renderWindowsFor } from './renderWindows'
+import type { RenderWindow } from './renderWindows'
 import { basemaps, basemapInsertionPoint, basemapLayerId, defaultBasemap, getBasemap } from './basemaps'
 import type { BasemapId } from './basemaps'
 import { terrainBaseUrl } from './sourceUrls'
+import type { TileEdits, TileInspector as TilesetInspector } from './tileInspector'
 
 type Kind = SourceKind
 type Layer = {
@@ -20,6 +23,7 @@ type Layer = {
   fileTemplate?: string
   sourceCrs?: string
   kind: Kind
+  renderWindow: RenderWindow
   visible: boolean
   local: boolean
   mounted?: boolean
@@ -28,6 +32,8 @@ type Layer = {
   bounds?: [number, number, number, number]
   imagery?: ImageryLayer
   tileset?: Cesium3DTileset
+  tileEdits?: TileEdits
+  tileInspector?: TilesetInspector
   tileFailure?: string
   terrain?: TerrainProvider
 }
@@ -37,8 +43,22 @@ type WmsCapabilities = { version: string; layers: WmsLayer[] }
 
 const mapElement = ref<HTMLElement>()
 const sceneElement = ref<HTMLElement>()
+const TileInspector = defineAsyncComponent(() => import('./TileInspector.vue'))
+const nodePanel = shallowRef<{ viewer: Viewer; controller: TilesetInspector; edits: TileEdits }>()
+const nodeLayer = computed(() => layers.value.find(layer => layer.tileInspector === nodePanel.value?.controller && !!layer.tileInspector))
+function toggleNodes(layer?: Layer) {
+  if (nodePanel.value && (!layer || layer.tileInspector === nodePanel.value.controller)) {
+    nodePanel.value = undefined
+    return
+  }
+  const selected = layer ?? layers.value.find(candidate => candidate.tileInspector)
+  if (scene && selected?.tileInspector && selected.tileEdits) {
+    nodePanel.value = { viewer: scene, controller: selected.tileInspector, edits: selected.tileEdits }
+  }
+}
 const ModelView = defineAsyncComponent(() => import('./ModelView.vue'))
-const mode = ref<'2d' | '3d' | 'model'>('2d')
+const mode = ref<RenderWindow>('2d')
+const lastOsg = shallowRef<{ path: string; unlit: boolean }>()
 const activeModelId = ref('')
 const addOpen = ref(true)
 const detail = shallowRef<Layer>()
@@ -49,6 +69,16 @@ const dragging = ref(false)
 let endDropListener: (() => void) | undefined
 let endOsgbErrorListener: (() => void) | undefined
 const kind = ref<Kind>('xyz')
+const requestedWindow = ref<RenderWindow>()
+const sourceWindows = computed(() => renderWindowsFor(kind.value))
+const sourceWindow = computed({
+  get: () => {
+    const selected = requestedWindow.value ?? mode.value
+    return sourceWindows.value.includes(selected) ? selected : sourceWindows.value[0]
+  },
+  set: (value: RenderWindow) => { requestedWindow.value = value },
+})
+watch(kind, () => { requestedWindow.value = undefined })
 const address = ref('')
 const sourceLayer = ref('')
 const local = ref(false)
@@ -281,20 +311,25 @@ async function show(view: '2d' | '3d') {
       await updateGlobeBasemap()
     }
   }
-  const { UrlTemplateImageryProvider, WebMercatorTilingScheme, Rectangle } = await import('cesium')
-  if (disposed) return
+  if (disposed || !scene) return
   for (const layer of [...layers.value].reverse()) {
-    if (!['xyz', 'geotiff'].includes(layer.kind) || !layer.resourceUrl || layer.imagery) continue
-    const provider = new UrlTemplateImageryProvider({
-      url: layer.resourceUrl,
-      tilingScheme: new WebMercatorTilingScheme(),
-      rectangle: layer.bounds ? Rectangle.fromDegrees(...layer.bounds) : undefined,
-      maximumLevel: layer.kind === 'geotiff' ? 22 : undefined,
-    })
-    layer.imagery = scene.imageryLayers.addImageryProvider(provider)
-    layer.imagery.show = layer.visible
+    if (layer.renderWindow === '3d' && ['xyz', 'geotiff', 'wms'].includes(layer.kind)) await attachImagery(layer, scene, true)
   }
-  scene.resize()
+  scene?.resize()
+}
+
+async function attachImagery(layer: Layer, viewer: Viewer, requireRegistered = false) {
+  if (!layer.resourceUrl || layer.imagery) return
+  const { UrlTemplateImageryProvider, WebMercatorTilingScheme, Rectangle } = await import('cesium')
+  if (disposed || viewer !== scene || viewer.isDestroyed() || layer.imagery || (requireRegistered && !layers.value.includes(layer))) return
+  const provider = new UrlTemplateImageryProvider({
+    url: layer.resourceUrl,
+    tilingScheme: new WebMercatorTilingScheme(),
+    rectangle: layer.bounds ? Rectangle.fromDegrees(...layer.bounds) : undefined,
+    maximumLevel: layer.kind === 'geotiff' ? 22 : undefined,
+  })
+  layer.imagery = viewer.imageryLayers.addImageryProvider(provider)
+  layer.imagery.show = layer.visible
 }
 
 function tileMemorySummary() {
@@ -309,7 +344,7 @@ async function attachTileset(layer: Layer, viewer: Viewer, reducedDetail = false
       layers.value = [...layers.value]
     }
   }
-  const { Cesium3DTileset } = await import('cesium')
+  const [{ Cesium3DTileset }, { inspectTileset, createTileEdits }] = await Promise.all([import('cesium'), import('./tileInspector')])
   const tileset = await Cesium3DTileset.fromUrl(layer.resourceUrl!, {
     maximumScreenSpaceError: reducedDetail ? 48 : 24,
     cacheBytes: (reducedDetail ? 128 : 256) * 1024 * 1024,
@@ -324,6 +359,8 @@ async function attachTileset(layer: Layer, viewer: Viewer, reducedDetail = false
   tileset.show = layer.visible
   viewer.scene.primitives.add(tileset)
   layer.tileset = tileset
+  layer.tileEdits ??= createTileEdits()
+  layer.tileInspector = inspectTileset(viewer, tileset, layer.tileEdits)
 }
 
 async function restoreScene() {
@@ -336,12 +373,15 @@ async function restoreScene() {
       destination: camera.positionWC.clone(),
       orientation: { direction: camera.directionWC.clone(), up: camera.upWC.clone() },
     }
+    nodePanel.value = undefined
+    for (const layer of layers.value) layer.tileInspector?.destroy()
     scene?.destroy()
     scene = undefined
     terrainBasemap = undefined
     for (const layer of layers.value) {
       layer.imagery = undefined
       layer.tileset = undefined
+      layer.tileInspector = undefined
       layer.tileFailure = undefined
     }
     await show('3d')
@@ -357,6 +397,7 @@ async function restoreScene() {
         layer.tileFailure = '重新加载失败'
       }
       if (!layers.value.includes(layer) && layer.tileset && !viewer.isDestroyed()) {
+        layer.tileInspector?.destroy()
         viewer.scene.primitives.remove(layer.tileset)
       }
     }
@@ -378,7 +419,7 @@ async function changeView(view: '2d' | '3d') {
 }
 
 function mapLayerIds(layer: Layer) {
-  if (['3dtiles', 'terrain', 'model'].includes(layer.kind)) return []
+  if (layer.renderWindow !== '2d') return []
   if (layer.kind !== 'mvt' && layer.kind !== 'vector') return [layer.id]
   return Array.from({ length: layer.sourceLayers ?? 0 }, (_, index) =>
     ['fill', 'line', 'point'].map(suffix => layer.id + '-' + index + '-' + suffix)).flat()
@@ -458,8 +499,9 @@ async function addLayer() {
     }
     const isLocal = isLocalSource.value
     const selectedKind = kind.value
+    const renderWindow = sourceWindow.value
     if (selectedKind === 'osgb') {
-      await invoke('open_osgb', { path: entered, unlit: osgbUnlit.value })
+      await openOsg({ path: entered, unlit: osgbUnlit.value })
       history.value = rememberSource(history.value, submittedGroup, submitted)
       historyWarning.value = writeHistory(history.value) ? '' : '无法保存最近使用的地址。'
       return
@@ -474,7 +516,7 @@ async function addLayer() {
     layer = {
       id: crypto.randomUUID(),
       label: (kind.value === 'mvt' && internalName) || parsed?.host || entered.split(/[\\/]/).filter(Boolean).at(-1) || entered,
-      kind: selectedKind, visible: true, local: isLocal, address: entered,
+      kind: selectedKind, renderWindow, visible: true, local: isLocal, address: entered,
       sourceCrs: submitted.sourceCrs,
       internalName: selectedKind === 'mvt' ? internalName : undefined,
       fileTemplate: isLocal && ['xyz', 'mvt'].includes(selectedKind) ? template : undefined,
@@ -538,6 +580,9 @@ async function addLayer() {
     } else if (layer.kind === 'model') {
       activeModelId.value = layer.id
       mode.value = 'model'
+    } else if (renderWindow === '3d') {
+      await show('3d')
+      if (scene) await attachImagery(layer, scene)
     } else {
       await show('2d')
       const names = internalName ? [internalName] : metadata?.names ?? []
@@ -550,7 +595,7 @@ async function addLayer() {
     persistHistory(rememberSource(history.value, submittedGroup, submitted))
     if (address.value.trim() === entered && historyKey.value === submittedGroup) address.value = ''
     if (layer.tileset) void scene?.zoomTo(layer.tileset)
-    if (layer.terrain && layer.bounds) void locateBoundedLayer(layer)
+    if (layer.renderWindow === '3d' && layer.bounds) void locateBoundedLayer(layer)
   } catch (cause) {
     if (layer) releaseLayer(layer)
     error.value = cause instanceof Error ? cause.message : String(cause)
@@ -572,6 +617,8 @@ function toggleLayer(layer: Layer) {
 }
 
 function releaseLayer(layer: Layer) {
+  if (layer.tileInspector && nodePanel.value?.controller === layer.tileInspector) nodePanel.value = undefined
+  layer.tileInspector?.destroy()
   if (layer.imagery) scene?.imageryLayers.remove(layer.imagery)
   if (layer.tileset) scene?.scene.primitives.remove(layer.tileset)
   else {
@@ -589,6 +636,42 @@ function selectTerrain(id?: string) {
   const active = layers.value.find(layer => layer.id === id)
   if (scene && ellipsoid) scene.terrainProvider = active?.terrain ?? ellipsoid
   layers.value = layers.value.map(layer => layer.terrain ? { ...layer, visible: layer.id === id } : layer)
+}
+
+async function openOsg(source: { path: string; unlit: boolean }) {
+  await invoke('open_osgb', source)
+  lastOsg.value = source
+  mode.value = 'osg'
+}
+
+async function reopenOsg() {
+  if (busy.value || !lastOsg.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    await openOsg(lastOsg.value)
+  } catch (cause) {
+    error.value = String(cause)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function selectWindow(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const selected = select.value as RenderWindow
+  if (selected === '2d' || selected === '3d') await changeView(selected)
+  else if (selected === 'model' && activeModel.value) selectModel(activeModel.value)
+  else if (selected === 'osg') {
+    if (lastOsg.value) {
+      await reopenOsg()
+    } else {
+      mode.value = 'osg'
+      kind.value = 'osgb'
+      addOpen.value = true
+    }
+  }
+  select.value = mode.value
 }
 
 function selectModel(layer: Layer) {
@@ -622,7 +705,7 @@ function zoomToBounds(bounds: NonNullable<Layer['bounds']>) {
 async function locateBoundedLayer(layer: Layer) {
   const bounds = layer.bounds
   if (!bounds) return
-  if (layer.terrain || (mode.value === '3d' && layer.kind === 'geotiff')) {
+  if (layer.renderWindow === '3d') {
     if (mode.value !== '3d') await changeView('3d')
     const { Rectangle } = await import('cesium')
     scene?.camera.flyTo({ destination: Rectangle.fromDegrees(...bounds) })
@@ -659,6 +742,7 @@ onBeforeUnmount(() => {
   endDropListener?.()
   endOsgbErrorListener?.()
   map?.remove()
+  for (const layer of layers.value) layer.tileInspector?.destroy()
   scene?.destroy()
 })
 </script>
@@ -667,13 +751,16 @@ onBeforeUnmount(() => {
   <header>
     <strong>GIS 数据预览</strong>
     <nav aria-label="地图视图">
-      <select v-if="mode !== 'model'" v-model="selectedBasemap" class="basemap-picker" aria-label="底图">
+      <select v-if="mode === '2d' || mode === '3d'" v-model="selectedBasemap" class="basemap-picker" aria-label="底图">
         <option value="none">无底图</option>
         <option v-for="(preset, id) in basemaps" :key="id" :value="id">{{ preset.label }}</option>
       </select>
-      <button :aria-pressed="mode === '2d'" @click="changeView('2d')">二维地图</button>
-      <button :aria-pressed="mode === '3d'" @click="changeView('3d')">三维场景</button>
-      <button v-if="activeModel" :aria-pressed="mode === 'model'" @click="selectModel(activeModel)">模型预览</button>
+      <select class="render-window-picker" aria-label="当前渲染窗口" :value="mode" :disabled="busy" @change="selectWindow">
+        <option value="2d">{{ renderWindowLabels['2d'] }}</option>
+        <option value="3d">{{ renderWindowLabels['3d'] }}</option>
+        <option v-if="activeModel" value="model">{{ renderWindowLabels.model }}</option>
+        <option v-if="desktop" value="osg">{{ renderWindowLabels.osg }}</option>
+      </select>
     </nav>
   </header>
   <main>
@@ -689,6 +776,11 @@ onBeforeUnmount(() => {
             <template v-for="(label, key) in labels" :key="key">
               <option v-if="desktop || (!isFileKind(key) && key !== 'wms' && key !== 'osgb')" :value="key">{{ label }}</option>
             </template>
+          </select>
+        </label>
+        <label v-if="sourceWindows.length > 1">渲染窗口
+          <select v-model="sourceWindow" :disabled="busy || picking">
+            <option v-for="window in sourceWindows" :key="window" :value="window">{{ renderWindowLabels[window] }}</option>
           </select>
         </label>
         <label v-if="desktop && !isFileSource && kind !== 'wms' && kind !== 'osgb'">来源
@@ -752,16 +844,17 @@ onBeforeUnmount(() => {
             <div class="layer-summary">
               <input type="checkbox" :checked="layer.visible" :aria-label="'显示 ' + layer.label" @change="toggleLayer(layer)">
               <button type="button" class="layer-title" :title="'查看 ' + layer.label + ' 的来源'" @click="viewDetails(layer)">
-                {{ layer.label }}<small>{{ layerFormat(layer) }}</small>
+                {{ layer.label }}<small>{{ layerFormat(layer) }} · {{ renderWindowLabels[layer.renderWindow] }}</small>
               </button>
               <button aria-label="移除图层" title="移除图层" class="icon-button" @click="removeLayer(layer)">×</button>
             </div>
             <div class="layer-actions">
+              <button v-if="layer.tileInspector" type="button" :aria-pressed="nodeLayer === layer" @click="changeView('3d').then(() => toggleNodes(layer))">节点</button>
               <button v-if="layer.tileset" @click="changeView('3d').then(() => scene?.zoomTo(layer.tileset!))">定位</button>
               <button v-else-if="layer.bounds" @click="locateBoundedLayer(layer)">定位</button>
               <button v-else-if="layer.kind === 'model'" @click="selectModel(layer)">预览</button>
               <button v-else-if="layer.terrain" @click="changeView('3d')">三维场景</button>
-              <button v-if="mapLayerIds(layer).length && index > 0" aria-label="上移图层" title="上移图层" @click="moveLayerUp(index)">↑</button>
+              <button v-if="(mapLayerIds(layer).length || layer.imagery) && index > 0" aria-label="上移图层" title="上移图层" @click="moveLayerUp(index)">↑</button>
               <button @click="viewDetails(layer)">详情</button>
             </div>
             <p v-if="layer.tileFailure" class="error" role="status">部分瓦片加载异常。{{ layer.tileFailure }}</p>
@@ -772,11 +865,18 @@ onBeforeUnmount(() => {
     <div class="viewport" aria-label="地图画布">
       <div v-show="mode === '2d'" ref="mapElement" class="canvas"></div>
       <div v-show="mode === '3d'" ref="sceneElement" class="canvas"></div>
+      <button v-if="mode === '3d' && !sceneError && layers.some(layer => layer.tileInspector)" type="button" class="node-panel-toggle" :aria-expanded="!!nodePanel" @click="toggleNodes()">节点树</button>
+      <TileInspector v-if="mode === '3d' && nodePanel && !sceneError" :key="nodeLayer?.id" v-bind="nodePanel" @close="toggleNodes()" />
       <div v-if="mode === '3d' && sceneError" class="map-empty scene-recovery">
         <p class="error" role="alert">{{ sceneError }}</p>
         <button type="button" :disabled="busy" @click="restoreScene">以较低细节重新加载三维场景</button>
       </div>
       <ModelView v-if="mode === 'model' && activeModel?.resourceUrl" :url="activeModel.resourceUrl" :label="activeModel.label" :visible="activeModel.visible" />
+      <div v-if="mode === 'osg'" class="map-empty scene-recovery">
+        <strong>{{ lastOsg ? 'OSGB 在独立窗口中预览' : '打开 OSGB 工程开始预览' }}</strong>
+        <small>{{ lastOsg ? '在左侧可选择另一个工程' : '在左侧选择 OSGB 工程目录' }}</small>
+        <button v-if="lastOsg" type="button" :disabled="busy" @click="reopenOsg">重新打开独立窗口</button>
+      </div>
       <div v-if="mode === '2d' && selectedBasemap === 'none' && !layers.some(layer => mapLayerIds(layer).length)" class="map-empty">
         <strong>添加图层以开始预览</strong>
         <small>{{ desktop ? '可将文件或瓦片目录拖入窗口' : '在左侧输入服务地址' }}</small>
@@ -784,7 +884,7 @@ onBeforeUnmount(() => {
       <div v-if="dragging" class="drop-overlay">松开鼠标以填写数据来源</div>
     </div>
   </main>
-  <footer><span>{{ mode === '2d' ? 'Web 墨卡托 · EPSG:3857' : mode === '3d' ? 'WGS 84 · 三维地球' : '独立模型 · 局部坐标' }}</span><span v-if="mode === '2d'">{{ pointer }}</span></footer>
+  <footer><span>{{ mode === '2d' ? 'Web 墨卡托 · EPSG:3857' : mode === '3d' ? 'WGS 84 · 三维地球' : mode === 'model' ? '独立模型 · 局部坐标' : 'OSG 独立窗口 · 局部坐标' }}</span><span v-if="mode === '2d'">{{ pointer }}</span></footer>
   <dialog ref="detailDialog" class="source-detail" aria-labelledby="detail-title">
     <template v-if="detail">
       <div class="dialog-heading">
@@ -793,6 +893,7 @@ onBeforeUnmount(() => {
       </div>
       <dl>
         <dt>数据类型</dt><dd>{{ layerFormat(detail) }}</dd>
+        <dt>渲染窗口</dt><dd>{{ renderWindowLabels[detail.renderWindow] }}</dd>
         <template v-if="detail.internalName"><dt>源图层</dt><dd>{{ detail.internalName }}</dd></template>
         <template v-if="detail.fileTemplate"><dt>瓦片模板</dt><dd>{{ detail.fileTemplate }}</dd></template>
         <template v-if="detail.sourceCrs"><dt>指定坐标系</dt><dd>{{ detail.sourceCrs }}</dd></template>

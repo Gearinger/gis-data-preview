@@ -55,7 +55,7 @@ GitHub Actions 将 OpenSceneGraph 运行时随 Windows 安装包分发。手动�
 
 ### Windows x64 安装包
 
-正式发行由 [GitHub Actions](.github/workflows/windows-release.yml) 构建。`main`、`master`、Pull Request 和手动运行会执行测试并生成可下载的 Windows x64 工件。推送与应用版本一致的 `v*` 标签（例如 `v0.2.0`）时，安装包和 SHA-256 文件会发布到 GitHub Releases。当前工作流使用系统 WebView2，GDAL/PROJ 随包提供。
+正式发行由 [GitHub Actions](.github/workflows/windows-release.yml) 构建。`main`、`master`、Pull Request 和手动运行会执行测试并生成可下载的 Windows x64 工件。推送与应用版本一致的 `v*` 标签（例如 `v0.0.3`）时，安装包和 SHA-256 文件会发布到 GitHub Releases。当前工作流使用系统 WebView2，GDAL/PROJ 随包提供。
 
 本地调试打包时，先运行 `npm ci`，再从项目根目录执行下方命令。
 

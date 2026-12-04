@@ -1,6 +1,6 @@
 {
   "productName": "GIS 数据预览",
-  "version": "0.2.0",
+  "version": "0.0.3",
   "identifier": "app.gis.preview",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -16,7 +16,7 @@
         "height": 800,
         "minWidth": 640,
         "minHeight": 480,
-        "userAgent": "GISDataPreview/0.2"
+        "userAgent": "GISDataPreview/0.0.3"
       }
     ]
   },

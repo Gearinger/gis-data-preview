@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "gis-data-preview"
-version = "0.2.0"
+version = "0.0.3"
 dependencies = [
  "flate2",
  "percent-encoding",

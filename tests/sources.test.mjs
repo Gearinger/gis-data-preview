@@ -3,6 +3,7 @@ import { beforeEach, test } from 'node:test'
 import { basemapInsertionPoint, basemaps, defaultBasemap, getBasemap } from '../src/basemaps.ts'
 import { readHistory, rememberSource, writeHistory, historyLabel } from '../src/sourceHistory.ts'
 import { resolveModelAsset, terrainBaseUrl } from '../src/sourceUrls.ts'
+import { renderWindowsFor } from '../src/renderWindows.ts'
 import { CesiumTerrainProvider, HeightmapTerrainData, Resource } from 'cesium'
 
 const values = new Map()
@@ -10,6 +11,16 @@ Object.defineProperty(globalThis, 'localStorage', {
   value: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
 })
 beforeEach(() => values.clear())
+
+test('imagery sources offer both maps while models and tiles use their supported windows', () => {
+  for (const kind of ['xyz', 'geotiff', 'wms']) assert.deepEqual(renderWindowsFor(kind), ['2d', '3d'])
+  assert.deepEqual(renderWindowsFor('vector'), ['2d'])
+  assert.deepEqual(renderWindowsFor('mvt'), ['2d'])
+  assert.deepEqual(renderWindowsFor('3dtiles'), ['3d'])
+  assert.deepEqual(renderWindowsFor('terrain'), ['3d'])
+  assert.deepEqual(renderWindowsFor('model'), ['model'])
+  assert.deepEqual(renderWindowsFor('osgb'), ['osg'])
+})
 
 const recent = {
   address: 'https://maps.example/wms?token=example',
