@@ -52,6 +52,7 @@ button.layer-title { background: transparent; border: none; padding: 2px 4px; fo
 .canvas { position: absolute; inset: 0; }
 .map-empty, .map-notice { position: absolute; inset: auto 50% 50% auto; transform: translate(50%, 50%); max-width: 90%; width: max-content; padding: 12px 20px; background: #f6f7f3; border: 1px solid #aabbae; border-radius: 6px; pointer-events: none; text-align: center; }
 .map-empty small, .model-tools small { display: block; }
+.scene-recovery { pointer-events: auto; }
 .model-view { position: absolute; inset: 0; }
 .model-tools { position: absolute; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; align-items: start; gap: 12px; pointer-events: none; }
 .model-tools > * { background: #f6f7f3; padding: 6px 10px; border-radius: 5px; }

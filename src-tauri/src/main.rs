@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod local_tiles;
+mod osgb;
 mod rasters;
 mod vectors;
 mod wms;
@@ -13,12 +14,17 @@ fn identify_source_path(path: String) -> Option<&'static str> {
             Some("3dtiles")
         } else if path.join("layer.json").is_file() {
             Some("terrain")
+        } else if osgb::is_project(path) {
+            Some("osgb")
         } else {
             Some("directory")
         };
     }
     if !path.is_file() {
         return None;
+    }
+    if osgb::is_osgb(path) {
+        return Some("osgb");
     }
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "tif" | "tiff" => Some("geotiff"),
@@ -40,6 +46,7 @@ mod tests {
             ("photo.TIF", "geotiff"),
             ("road.fgb", "vector"),
             ("room.FBX", "model"),
+            ("Data.OSGB", "osgb"),
         ] {
             std::fs::write(path(name), []).unwrap();
             assert_eq!(identify_source_path(path(name)), Some(expected));
@@ -48,6 +55,7 @@ mod tests {
         for (dir, manifest, expected) in [
             ("terrain", "layer.json", "terrain"),
             ("tiles", "tileset.json", "3dtiles"),
+            ("osgb", "Data.osgb", "osgb"),
         ] {
             std::fs::create_dir(path(dir)).unwrap();
             std::fs::write(temp.path().join(dir).join(manifest), b"{}").unwrap();
@@ -73,6 +81,9 @@ async fn choose_source_path(app: tauri::AppHandle, kind: String) -> Result<Optio
                 .set_title("选择文件")
                 .add_filter(name, extensions)
                 .blocking_pick_file(),
+            None if kind == "osgb" => picker
+                .set_title("选择 OSGB 工程目录")
+                .blocking_pick_folder(),
             None => picker.set_title("选择瓦片目录").blocking_pick_folder(),
         };
         selected
@@ -105,6 +116,7 @@ fn main() {
             vectors::unmount_vector,
             choose_source_path,
             identify_source_path,
+            osgb::open_osgb,
             wms::discover_wms,
             wms::mount_wms,
             wms::unmount_wms

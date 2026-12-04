@@ -1,4 +1,4 @@
-export type SourceKind = 'xyz' | 'mvt' | '3dtiles' | 'geotiff' | 'wms' | 'terrain' | 'vector' | 'model'
+export type SourceKind = 'xyz' | 'mvt' | '3dtiles' | 'geotiff' | 'wms' | 'terrain' | 'vector' | 'model' | 'osgb'
 
 export type RecentSource = {
   address: string
@@ -27,7 +27,7 @@ export function readHistory(): History {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     const history: History = {}
     for (const [key, entries] of Object.entries(parsed)) {
-      if (/^(xyz|mvt|3dtiles|geotiff|wms|terrain|vector|model):(local|url)$/.test(key) && Array.isArray(entries)) {
+      if (/^(xyz|mvt|3dtiles|geotiff|wms|terrain|vector|model|osgb):(local|url)$/.test(key) && Array.isArray(entries)) {
         history[key] = entries.filter(isRecentSource).slice(0, historyLimit)
       }
     }

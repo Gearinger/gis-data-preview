@@ -36,7 +36,7 @@ jobs:
       - uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: gis-build
-          create-args: gdal=3.10.3
+          create-args: gdal=3.10.3 openscenegraph=3.6.5
           init-shell: none
           cache-downloads: true
       - name: Test and build Windows x64 installer

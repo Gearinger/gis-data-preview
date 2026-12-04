@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$GdalDirectory,
+    [string]$OsgDirectory = $env:CONDA_PREFIX,
     [switch]$StageOnly,
     [switch]$ExternalWebView
 )
@@ -23,32 +24,35 @@ $dumpbin = Join-Path $tools.FullName 'bin/Hostx64/x64/dumpbin.exe'
 $redistributable = Get-ChildItem -Path (Join-Path $visualStudio 'VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT') -Directory |
     Sort-Object FullName -Descending | Select-Object -First 1
 
-New-Item -ItemType Directory -Force -Path $staging | Out-Null
-$pending = [System.Collections.Generic.Queue[string]]::new()
-$staged = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($program in 'gdalinfo.exe', 'gdalwarp.exe', 'gdal_translate.exe', 'ogr2ogr.exe') {
-    $pending.Enqueue((Get-Item -LiteralPath (Join-Path $gdalBin $program)).FullName)
-}
-while ($pending.Count) {
-    $source = $pending.Dequeue()
-    if (!$staged.Add([IO.Path]::GetFileName($source))) { continue }
-    Copy-Item -LiteralPath $source -Destination $staging -Force
-    $dependencies = & $dumpbin /nologo /dependents $source
-    if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $source" }
-    foreach ($line in $dependencies) {
-        if ($line -notmatch '^\s+([a-zA-Z0-9_.-]+\.dll)\s*$') { continue }
-        $name = $Matches[1]
-        $dependency = Join-Path $gdalBin $name
-        if (!(Test-Path -LiteralPath $dependency) -and $redistributable) {
-            $dependency = Join-Path $redistributable.FullName $name
-        }
-        if (Test-Path -LiteralPath $dependency -PathType Leaf) {
-            $pending.Enqueue($dependency)
-        } elseif ($name -match '^(MSVCP140|VCRUNTIME140|CONCRT140)') {
-            throw "Missing redistributable library: $name"
+function Stage-Runtime([string]$binaryDirectory, [string]$destination, [string[]]$files) {
+    New-Item -ItemType Directory -Force -Path $destination | Out-Null
+    $pending = [System.Collections.Generic.Queue[string]]::new()
+    $staged = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $files) { $pending.Enqueue($file) }
+    while ($pending.Count) {
+        $source = $pending.Dequeue()
+        if (!$staged.Add([IO.Path]::GetFileName($source))) { continue }
+        Copy-Item -LiteralPath $source -Destination $destination -Force
+        $dependencies = & $dumpbin /nologo /dependents $source
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $source" }
+        foreach ($line in $dependencies) {
+            if ($line -notmatch '^\s+([a-zA-Z0-9_.-]+\.dll)\s*$') { continue }
+            $name = $Matches[1]
+            $dependency = Join-Path $binaryDirectory $name
+            if (!(Test-Path -LiteralPath $dependency) -and $redistributable) {
+                $dependency = Join-Path $redistributable.FullName $name
+            }
+            if (Test-Path -LiteralPath $dependency -PathType Leaf) {
+                $pending.Enqueue($dependency)
+            } elseif ($name -match '^(MSVCP140|VCRUNTIME140|CONCRT140)') {
+                throw "Missing redistributable library: $name"
+            }
         }
     }
 }
+$gdalPrograms = 'gdalinfo.exe', 'gdalwarp.exe', 'gdal_translate.exe', 'ogr2ogr.exe' |
+    ForEach-Object { (Get-Item -LiteralPath (Join-Path $gdalBin $_)).FullName }
+Stage-Runtime $gdalBin $staging $gdalPrograms
 
 $gdalData = @('gdal-data', 'Library/share/gdal') | ForEach-Object { Join-Path $gdal $_ } |
     Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
@@ -76,10 +80,47 @@ try {
     foreach ($name in $envBefore.Keys) { Set-Item -Path "Env:$name" -Value $envBefore[$name] }
 }
 
+$resources = @{ 'target/release-resources/gdal/' = 'gdal/' }
+if ($OsgDirectory) {
+    $osgBin = @($OsgDirectory, (Join-Path $OsgDirectory 'Library/bin')) | Where-Object {
+        Test-Path -LiteralPath (Join-Path $_ 'osgviewer.exe') -PathType Leaf
+    } | Select-Object -First 1
+    if (!$osgBin) { throw 'osgviewer.exe was not found in the OpenSceneGraph runtime.' }
+    $osgStage = Join-Path $tauriDirectory 'target/release-resources/osg'
+    $plugins = @(Get-ChildItem -LiteralPath $OsgDirectory -Recurse -File -Filter 'osgdb_*.dll' |
+        Where-Object Name -Match '^osgdb_(osg|osg2|serializers_osg.*|deprecated_osg.*|jpeg|png|dds|tga|bmp|gif|tiff|rgb)\.dll$')
+    if (!($plugins | Where-Object Name -eq 'osgdb_osg.dll')) { throw 'Missing OpenSceneGraph OSGB reader.' }
+    $viewer = Join-Path $osgBin 'osgviewer.exe'
+    Stage-Runtime $osgBin $osgStage (@($viewer) + @($plugins | ForEach-Object FullName))
+    $resources['target/release-resources/osg/'] = 'osg/'
+
+    # Exercise the binary reader without opening a window or using Conda's PATH.
+    $osgCheck = Join-Path $tauriDirectory 'target/osg-check'
+    $converter = Join-Path $osgBin 'osgconv.exe'
+    Stage-Runtime $osgBin $osgCheck (@($viewer, $converter) + @($plugins | ForEach-Object FullName))
+    $fixture = Join-Path $osgCheck 'fixture.osgt'
+    $binary = Join-Path $osgCheck 'fixture.osgb'
+    $roundTrip = Join-Path $osgCheck 'roundtrip.osgt'
+    @('#Ascii Scene', '#Version 161', '#Generator OpenSceneGraph 3.6.5', 'osg::Group { UniqueID 1 }') | Set-Content -LiteralPath $fixture -Encoding ascii
+    $savedPath = $env:PATH
+    $savedOsgPath = $env:OSG_LIBRARY_PATH
+    try {
+        $env:PATH = Join-Path $env:SystemRoot 'System32'
+        $env:OSG_LIBRARY_PATH = $osgCheck
+        & (Join-Path $osgCheck 'osgconv.exe') $fixture $binary
+        if ($LASTEXITCODE -ne 0) { throw 'Bundled OSG binary writer failed.' }
+        & (Join-Path $osgCheck 'osgconv.exe') $binary $roundTrip
+        if ($LASTEXITCODE -ne 0) { throw 'Bundled OSGB reader failed.' }
+    } finally {
+        $env:PATH = $savedPath
+        $env:OSG_LIBRARY_PATH = $savedOsgPath
+    }
+}
+
 $webviewMode = if ($ExternalWebView) { 'skip' } else { 'offlineInstaller' }
 $config = @{
     bundle = @{
-        resources = @{ 'target/release-resources/gdal/' = 'gdal/' }
+        resources = $resources
         windows = @{ webviewInstallMode = @{ type = $webviewMode } }
     }
 }

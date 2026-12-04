@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { Map, NavigationControl } from 'maplibre-gl'
 import type { Cesium3DTileset, EllipsoidTerrainProvider, ImageryLayer, TerrainProvider, Viewer } from 'cesium'
 import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { historyLabel, readHistory, rememberSource, writeHistory } from './sourceHistory'
 import type { RecentSource, SourceKind } from './sourceHistory'
@@ -27,6 +28,7 @@ type Layer = {
   bounds?: [number, number, number, number]
   imagery?: ImageryLayer
   tileset?: Cesium3DTileset
+  tileFailure?: string
   terrain?: TerrainProvider
 }
 type TileMetadata = { minzoom?: number; maxzoom?: number; bounds?: [number, number, number, number]; names: string[] }
@@ -45,6 +47,7 @@ const detailAddress = ref<HTMLTextAreaElement>()
 const copyStatus = ref('')
 const dragging = ref(false)
 let endDropListener: (() => void) | undefined
+let endOsgbErrorListener: (() => void) | undefined
 const kind = ref<Kind>('xyz')
 const address = ref('')
 const sourceLayer = ref('')
@@ -52,6 +55,7 @@ const local = ref(false)
 const fileTemplate = ref('')
 const desktop = isTauri()
 const error = ref('')
+const sceneError = ref('')
 const busy = ref(false)
 const layers = shallowRef<Layer[]>([])
 const pointer = ref('')
@@ -59,11 +63,12 @@ const selectedBasemap = ref<BasemapId>(defaultBasemap)
 const sourceCrs = ref<RecentSource['sourceCrs']>('')
 const useLastBandAsAlpha = ref(false)
 const picking = ref(false)
+const osgbUnlit = ref(false)
 const historyWarning = ref('')
 const history = shallowRef(readHistory())
 const isFileKind = (value: Kind) => value === 'geotiff' || value === 'vector' || value === 'model'
 const isFileSource = computed(() => isFileKind(kind.value))
-const isLocalSource = computed(() => isFileSource.value || (kind.value !== 'wms' && local.value))
+const isLocalSource = computed(() => isFileSource.value || kind.value === 'osgb' || (kind.value !== 'wms' && local.value))
 const historyKey = computed(() => kind.value + (isLocalSource.value ? ':local' : ':url'))
 const recentSources = computed(() => history.value[historyKey.value] ?? [])
 const discoveringWms = ref(false)
@@ -72,7 +77,7 @@ const currentWms = computed(() => wms.value?.address === address.value.trim() ? 
 const selectedWmsLayer = computed(() => currentWms.value?.layers.find(layer => layer.name === sourceLayer.value))
 const labels = {
   geotiff: 'GeoTIFF', vector: '矢量文件（SHP / FGB / GeoJSON）', xyz: 'XYZ 影像', mvt: 'MVT 矢量',
-  wms: 'WMS 服务', '3dtiles': '3D Tiles', terrain: 'Cesium Terrain', model: '本地模型（GLB / OBJ / FBX）',
+  wms: 'WMS 服务', '3dtiles': '3D Tiles', terrain: 'Cesium Terrain', osgb: 'OSGB（独立窗口）', model: '本地模型（GLB / OBJ / FBX）',
 }
 const activeModel = computed(() => layers.value.find(layer => layer.id === activeModelId.value))
 function layerFormat(layer: Layer) {
@@ -170,6 +175,12 @@ function clearRecent() {
 
 onMounted(() => {
   if (desktop) {
+    void listen<string>('osgb-preview-error', ({ payload }) => {
+      error.value = payload
+    }).then(unlisten => {
+      if (disposed) unlisten()
+      else endOsgbErrorListener = unlisten
+    }).catch(cause => console.warn('OSGB diagnostics unavailable', cause))
     void getCurrentWebview().onDragDropEvent(({ payload }) => {
       dragging.value = payload.type === 'over' || payload.type === 'enter'
       if (payload.type === 'drop') void fillDroppedPath(payload.paths)
@@ -244,17 +255,28 @@ async function show(view: '2d' | '3d') {
     return
   }
   if (!scene) {
-    const { Viewer, EllipsoidTerrainProvider, Color } = await import('cesium')
+    const { Viewer, EllipsoidTerrainProvider, Color, RequestScheduler } = await import('cesium')
     await import('cesium/Build/Cesium/Widgets/widgets.css')
     if (disposed) return
     if (!scene) {
+      // Large B3DM loads can overlap network copies, image decoding, and GPU uploads.
+      RequestScheduler.maximumRequestsPerServer = Math.min(RequestScheduler.maximumRequestsPerServer, 6)
       ellipsoid = new EllipsoidTerrainProvider()
       scene = new Viewer(sceneElement.value!, {
         baseLayer: false, terrainProvider: ellipsoid,
         baseLayerPicker: false, geocoder: false, animation: false, timeline: false,
         homeButton: false, sceneModePicker: false, navigationHelpButton: false,
-        selectionIndicator: false, infoBox: false,
+        selectionIndicator: false, infoBox: false, showRenderLoopErrors: false,
+        msaaSamples: 1,
       })
+      scene.scene.renderError.addEventListener((_scene, cause) => {
+        if (!sceneError.value) {
+          sceneError.value = '三维渲染已停止。' + (cause instanceof Error ? cause.message : String(cause)) + tileMemorySummary()
+        }
+      })
+      scene.canvas.addEventListener('webglcontextlost', () => {
+        sceneError.value = '三维图形上下文已丢失，可以重新加载场景。' + tileMemorySummary()
+      }, { once: true })
       scene.scene.globe.baseColor = Color.fromCssColorString('#587472')
       await updateGlobeBasemap()
     }
@@ -273,6 +295,77 @@ async function show(view: '2d' | '3d') {
     layer.imagery.show = layer.visible
   }
   scene.resize()
+}
+
+function tileMemorySummary() {
+  const bytes = layers.value.reduce((total, layer) => total + (layer.tileset?.totalMemoryUsageInBytes ?? 0), 0)
+  return bytes > 0 ? ` Cesium 已统计的瓦片内存约 ${Math.round(bytes / 1024 ** 2)} MiB。` : ''
+}
+
+async function attachTileset(layer: Layer, viewer: Viewer, reducedDetail = false) {
+  function reportFailure(message: string) {
+    if (!layer.tileFailure) {
+      layer.tileFailure = message.split(/\r?\n/)[0].replace(/https?:\/\/[^\s]+/g, '[瓦片地址]').slice(0, 180) || '读取失败'
+      layers.value = [...layers.value]
+    }
+  }
+  const { Cesium3DTileset } = await import('cesium')
+  const tileset = await Cesium3DTileset.fromUrl(layer.resourceUrl!, {
+    maximumScreenSpaceError: reducedDetail ? 48 : 24,
+    cacheBytes: (reducedDetail ? 128 : 256) * 1024 * 1024,
+    maximumCacheOverflowBytes: 128 * 1024 * 1024,
+    preloadFlightDestinations: false,
+  })
+  if (disposed || viewer.isDestroyed() || viewer !== scene) {
+    tileset.destroy()
+    return
+  }
+  tileset.tileFailed.addEventListener(({ message }) => reportFailure(message))
+  tileset.show = layer.visible
+  viewer.scene.primitives.add(tileset)
+  layer.tileset = tileset
+}
+
+async function restoreScene() {
+  if (busy.value) return
+  busy.value = true
+  sceneError.value = ''
+  try {
+    const camera = scene?.camera
+    const view = camera && {
+      destination: camera.positionWC.clone(),
+      orientation: { direction: camera.directionWC.clone(), up: camera.upWC.clone() },
+    }
+    scene?.destroy()
+    scene = undefined
+    terrainBasemap = undefined
+    for (const layer of layers.value) {
+      layer.imagery = undefined
+      layer.tileset = undefined
+      layer.tileFailure = undefined
+    }
+    await show('3d')
+    const viewer = scene as Viewer | undefined
+    if (!viewer || disposed) return
+    selectTerrain(layers.value.find(layer => layer.terrain && layer.visible)?.id)
+    if (view) viewer.camera.setView(view)
+    for (const layer of [...layers.value].reverse()) {
+      if (layer.kind !== '3dtiles' || !layer.resourceUrl) continue
+      try {
+        await attachTileset(layer, viewer, true)
+      } catch {
+        layer.tileFailure = '重新加载失败'
+      }
+      if (!layers.value.includes(layer) && layer.tileset && !viewer.isDestroyed()) {
+        viewer.scene.primitives.remove(layer.tileset)
+      }
+    }
+    layers.value = [...layers.value]
+  } catch (cause) {
+    sceneError.value = '无法恢复三维场景。' + String(cause)
+  } finally {
+    busy.value = false
+  }
 }
 
 async function changeView(view: '2d' | '3d') {
@@ -365,6 +458,12 @@ async function addLayer() {
     }
     const isLocal = isLocalSource.value
     const selectedKind = kind.value
+    if (selectedKind === 'osgb') {
+      await invoke('open_osgb', { path: entered, unlit: osgbUnlit.value })
+      history.value = rememberSource(history.value, submittedGroup, submitted)
+      historyWarning.value = writeHistory(history.value) ? '' : '无法保存最近使用的地址。'
+      return
+    }
     const parsed = isLocal ? undefined : new URL(entered)
     if (parsed && !['http:', 'https:'].includes(parsed.protocol)) throw new Error('请输入 HTTP 或 HTTPS 地址。')
     const template = isLocal ? submitted.fileTemplate || (selectedKind === 'mvt' ? '{z}/{x}/{y}.pbf' : '{z}/{x}/{y}.png') : entered
@@ -418,14 +517,8 @@ async function addLayer() {
     layer.resourceUrl = resourceUrl
     if (layer.kind === '3dtiles') {
       await show('3d')
-      const { Cesium3DTileset } = await import('cesium')
-      const tileset = await Cesium3DTileset.fromUrl(resourceUrl)
-      if (disposed || !scene) {
-        tileset.destroy()
-        return
-      }
-      scene.scene.primitives.add(tileset)
-      layer.tileset = tileset
+      if (disposed || !scene) return
+      await attachTileset(layer, scene)
     } else if (layer.kind === 'terrain') {
       await show('3d')
       const { CesiumTerrainProvider, Resource } = await import('cesium')
@@ -564,6 +657,7 @@ function moveLayerUp(index: number) {
 onBeforeUnmount(() => {
   disposed = true
   endDropListener?.()
+  endOsgbErrorListener?.()
   map?.remove()
   scene?.destroy()
 })
@@ -593,11 +687,11 @@ onBeforeUnmount(() => {
         <label>数据类型
           <select v-model="kind">
             <template v-for="(label, key) in labels" :key="key">
-              <option v-if="desktop || (!isFileKind(key) && key !== 'wms')" :value="key">{{ label }}</option>
+              <option v-if="desktop || (!isFileKind(key) && key !== 'wms' && key !== 'osgb')" :value="key">{{ label }}</option>
             </template>
           </select>
         </label>
-        <label v-if="desktop && !isFileSource && kind !== 'wms'">来源
+        <label v-if="desktop && !isFileSource && kind !== 'wms' && kind !== 'osgb'">来源
           <select v-model="local">
             <option :value="false">服务 URL</option>
             <option :value="true">本地目录</option>
@@ -606,7 +700,7 @@ onBeforeUnmount(() => {
         <div class="address-field">
           <label for="source-address">{{ isFileSource ? '文件路径' : isLocalSource ? '目录路径' : '服务地址' }}</label>
           <div class="address-actions">
-            <input id="source-address" v-model="address" type="text" required :placeholder="isFileSource ? '选择文件或粘贴完整路径' : isLocalSource ? '选择瓦片目录' : kind === 'wms' ? 'https://…/wms' : kind === '3dtiles' ? 'https://…/tileset.json' : kind === 'terrain' ? 'https://…/layer.json' : 'https://…/{z}/{x}/{y}'">
+            <input id="source-address" v-model="address" type="text" required :placeholder="kind === 'osgb' ? '选择 OSGB 工程目录或拖入入口文件' : isFileSource ? '选择文件或粘贴完整路径' : isLocalSource ? '选择瓦片目录' : kind === 'wms' ? 'https://…/wms' : kind === '3dtiles' ? 'https://…/tileset.json' : kind === 'terrain' ? 'https://…/layer.json' : 'https://…/{z}/{x}/{y}'">
             <button v-if="desktop && isLocalSource" type="button" :disabled="busy || picking" @click="browse">浏览…</button>
           </div>
         </div>
@@ -643,7 +737,11 @@ onBeforeUnmount(() => {
         <label v-if="kind === 'mvt'">内部图层名
           <input v-model="sourceLayer" :required="!local" :placeholder="local ? '留空读取 metadata.json' : '例如 roads'">
         </label>
-        <button class="primary" type="submit" :disabled="busy || picking || (kind === 'wms' && (!selectedWmsLayer || discoveringWms))">{{ busy ? '正在加载…' : '添加图层' }}</button>
+        <label v-if="kind === 'osgb'" class="layer">
+          <input v-model="osgbUnlit" type="checkbox">
+          关闭预览光照
+        </label>
+        <button class="primary" type="submit" :disabled="busy || picking || (kind === 'wms' && (!selectedWmsLayer || discoveringWms))">{{ busy ? '正在加载…' : kind === 'osgb' ? '打开 OSGB 预览' : '添加图层' }}</button>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
       </form>
       <section class="layers">
@@ -666,6 +764,7 @@ onBeforeUnmount(() => {
               <button v-if="mapLayerIds(layer).length && index > 0" aria-label="上移图层" title="上移图层" @click="moveLayerUp(index)">↑</button>
               <button @click="viewDetails(layer)">详情</button>
             </div>
+            <p v-if="layer.tileFailure" class="error" role="status">部分瓦片加载异常。{{ layer.tileFailure }}</p>
           </li>
         </ul>
       </section>
@@ -673,6 +772,10 @@ onBeforeUnmount(() => {
     <div class="viewport" aria-label="地图画布">
       <div v-show="mode === '2d'" ref="mapElement" class="canvas"></div>
       <div v-show="mode === '3d'" ref="sceneElement" class="canvas"></div>
+      <div v-if="mode === '3d' && sceneError" class="map-empty scene-recovery">
+        <p class="error" role="alert">{{ sceneError }}</p>
+        <button type="button" :disabled="busy" @click="restoreScene">以较低细节重新加载三维场景</button>
+      </div>
       <ModelView v-if="mode === 'model' && activeModel?.resourceUrl" :url="activeModel.resourceUrl" :label="activeModel.label" :visible="activeModel.visible" />
       <div v-if="mode === '2d' && selectedBasemap === 'none' && !layers.some(layer => mapLayerIds(layer).length)" class="map-empty">
         <strong>添加图层以开始预览</strong>
